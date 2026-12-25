@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -17,152 +17,44 @@ import (
 	"github.com/basel-ax/ycp/redis"
 	"github.com/basel-ax/ycp/ui"
 	"github.com/basel-ax/ycp/youtube"
-	"golang.org/x/sys/unix"
-	"golang.org/x/term"
 )
 
-type Stats struct {
-	CommentsRead     int
-	LettersTyped     int
-	CommandsSent     int
-	TriggeredLetters []string
-}
+var errESC = errors.New("ESC pressed")
 
-func (s *Stats) RecordComment()         { s.CommentsRead++ }
-func (s *Stats) RecordLetter()          { s.LettersTyped++ }
-func (s *Stats) RecordCommand()         { s.CommandsSent++ }
-func (s *Stats) RecordTrigger(l string) { s.TriggeredLetters = append(s.TriggeredLetters, l) }
-
-// commentSource unifies mock and YouTube comment streams.
-type commentSource interface {
-	Read(ctx context.Context) <-chan string
-}
-
-type mockSource struct{}
-
-func (m *mockSource) Read(ctx context.Context) <-chan string {
-	return mock.NewSource().Read(ctx)
-}
-
-type youtubeSource struct {
-	videoID string
-	apiKey  string
-}
-
-func (y *youtubeSource) Read(ctx context.Context) <-chan string {
-	return youtube.FetchComments(ctx, y.videoID, y.apiKey)
-}
-
-type Logger struct {
-	file *os.File
-}
-
-func NewLogger(filePath string) (*Logger, error) {
-	file, err := os.Create(filePath)
-	if err != nil {
-		return nil, err
+// openComments returns the live chat stream, or the mock stream when no stream
+// is configured or YouTube cannot be reached.
+func openComments(ctx context.Context, cfg *config.Config) <-chan string {
+	if cfg.StreamURL != "" {
+		comments, err := openYouTube(ctx, cfg)
+		if err == nil {
+			return comments
+		}
+		if ctx.Err() == nil {
+			log.Printf("YouTube unavailable, falling back to mock comments: %v", err)
+			fmt.Printf("WARNING: YouTube chat unavailable (%v).\nUsing MOCK comments. They are still counted in Redis.\n", err)
+		}
 	}
-	return &Logger{file: file}, nil
+	return mock.Open(ctx)
 }
 
-func (l *Logger) LogComment(comment string) error {
-	_, err := l.file.WriteString(comment + "\n")
-	return err
+func openYouTube(ctx context.Context, cfg *config.Config) (<-chan string, error) {
+	if cfg.YouTubeAPIKey == "" {
+		return nil, errors.New("YOUTUBE_API_KEY is empty")
+	}
+	return youtube.Open(ctx, cfg.StreamURL, cfg.YouTubeAPIKey)
 }
 
-func (l *Logger) LogEvent(event string) error {
-	_, err := l.file.WriteString("[EVENT] " + event + "\n")
-	return err
-}
-
-func (l *Logger) Close() error {
-	return l.file.Close()
-}
-
-func readComments(ctx context.Context, cfg *config.Config) <-chan string {
-	var src commentSource
-	if cfg.StreamURL != "" && cfg.YouTubeAPIKey != "" {
-		videoID, err := youtube.ExtractVideoID(cfg.StreamURL)
-		if err != nil {
-			log.Printf("Error extracting video ID: %v", err)
-			log.Println("Falling back to mock comments")
-		} else {
-			ytCtx, ytCancel := context.WithCancel(ctx)
-			defer ytCancel()
-
-			src = &youtubeSource{videoID: videoID, apiKey: cfg.YouTubeAPIKey}
-			ytComments := src.Read(ytCtx)
-
-			select {
-			case msg, ok := <-ytComments:
-				if ok {
-					log.Printf("YouTube API connected with message: %s", msg)
-					// Forward first message + remaining on a merged channel
-					ch := make(chan string, 1)
-					go func() {
-						defer close(ch)
-						defer ytCancel()
-						ch <- msg
-						for m := range ytComments {
-							ch <- m
-						}
-					}()
-					return ch
-				}
-			case <-time.After(3 * time.Second):
-				log.Println("YouTube API timeout, falling back to mock comments")
+// run feeds comments to proc until it is done, the stream ends or ctx is cancelled.
+func run(ctx context.Context, proc *processor.Processor, comments <-chan string) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case comment, ok := <-comments:
+			if !ok || proc.Process(ctx, comment) {
+				return
 			}
 		}
-	}
-
-	return (&mockSource{}).Read(ctx)
-}
-
-// listenForESC watches for ESC key press and cancels context to stop processing.
-// Uses raw terminal mode for single-keypress detection without Enter.
-func listenForESC(ctx context.Context, cancel context.CancelFunc, escPressed chan<- struct{}) {
-	fd := int(os.Stdin.Fd())
-
-	oldState, err := term.MakeRaw(fd)
-	if err != nil {
-		log.Printf("Warning: ESC listener not available: %v", err)
-		return
-	}
-	defer term.Restore(fd, oldState)
-
-	// Re-enable output processing — term.MakeRaw disables OPOST,
-	// which breaks \n → CR+LF translation and causes shifted output.
-	if ts, err := unix.IoctlGetTermios(fd, unix.TCGETS); err == nil {
-		ts.Oflag |= unix.OPOST
-		unix.IoctlSetTermios(fd, unix.TCSETS, ts)
-	}
-
-	buf := make([]byte, 1)
-	readCh := make(chan struct {
-		n   int
-		err error
-	}, 1)
-
-	go func() {
-		n, err := os.Stdin.Read(buf)
-		readCh <- struct {
-			n   int
-			err error
-		}{n, err}
-	}()
-
-	select {
-	case <-ctx.Done():
-		return
-	case result := <-readCh:
-		if result.err != nil || result.n == 0 {
-			return
-		}
-		if buf[0] == 27 { // ESC key
-			close(escPressed)
-			cancel()
-		}
-		return
 	}
 }
 
@@ -181,76 +73,48 @@ func main() {
 	}
 	defer redisClient.Close()
 
-	var logger processor.Logger
-	if *devMode {
-		logger = nil
-	} else {
-		timestamp := time.Now().Format("2006-01-02_15-04-05")
-		logFileName := fmt.Sprintf("comments_%s.log", timestamp)
-		realLogger, err := NewLogger(logFileName)
-		if err != nil {
-			log.Fatalf("Error initializing logger: %v", err)
-		}
-		logger = realLogger
-		defer realLogger.Close()
-	}
-
-	// Errors still go into the log file via the Logger.
+	comments := log.New(os.Stdout, "Comment: ", 0)
 	if !*devMode {
-		log.SetOutput(io.Discard)
+		file, err := os.Create(fmt.Sprintf("comments_%s.log", time.Now().Format("2006-01-02_15-04-05")))
+		if err != nil {
+			log.Fatalf("Error initializing log file: %v", err)
+		}
+		defer file.Close()
+		comments = log.New(file, "", 0)
+		log.SetOutput(file)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	proc := processor.New(cfg, redisClient, comments)
 
-	ui.DisplayHomeScreen(cfg.TotalLimit, cfg.TimeLimit, cfg.RedisCount, cfg.FinalComment, cfg.APIConnection)
-
+	ui.DisplayHomeScreen(cfg.TotalLimit, cfg.TimeLimit, cfg.RedisCount, cfg.FinalComment)
 	fmt.Scanln()
 	ui.ClearConsole()
 
-	stats := &Stats{}
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithCancelCause(sigCtx)
+	defer cancel(nil)
 
-	proc := processor.New(cfg, stats, redisClient, logger, *devMode)
+	source := openComments(ctx, cfg)
 
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	ctx, cancelTimeout := context.WithTimeout(ctx, time.Duration(cfg.TimeLimit)*time.Second)
+	defer cancelTimeout()
 
-	comments := readComments(ctx, cfg)
+	restoreTerminal := ui.WatchQuit(func() { cancel(errESC) })
+	run(ctx, proc, source)
+	restoreTerminal()
 
-	escPressed := make(chan struct{})
-	go listenForESC(ctx, cancel, escPressed)
-
-	go func() {
-		defer cancel()
-		for comment := range comments {
-			terminate, triggeredLetter := proc.Process(comment)
-			if terminate {
-				return
-			}
-			// Increment TotalLimit when a threshold was triggered (processor no longer mutates config)
-			if triggeredLetter != "" {
-				cfg.TotalLimit++
-			}
-			if stats.CommandsSent >= cfg.TotalLimit {
-				return
-			}
-		}
-	}()
-
-	select {
-	case <-escPressed:
+	switch {
+	case errors.Is(context.Cause(ctx), errESC):
 		fmt.Println("\nESC pressed. Stopping...")
-	case <-ctx.Done():
-		if stats.CommandsSent >= cfg.TotalLimit || stats.CommentsRead > 0 {
-			fmt.Println("\nProcessing completed.")
-		}
-	case <-signals:
-		cancel()
-		fmt.Println("\nReceived interrupt signal. Shutting down...")
-	case <-time.After(time.Duration(cfg.TimeLimit) * time.Second):
-		cancel()
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		fmt.Println("\nTime limit reached. Shutting down...")
+	case ctx.Err() != nil:
+		fmt.Println("\nReceived interrupt signal. Shutting down...")
+	default:
+		fmt.Println("\nProcessing completed.")
 	}
 
-	ui.DisplayFinalScreen(stats.CommentsRead, stats.LettersTyped, stats.CommandsSent, stats.TriggeredLetters)
+	stats := proc.Stats()
+	ui.DisplayFinalScreen(stats.CommentsRead, stats.LettersTyped, stats.CommandsSent, stats.Triggered)
 }

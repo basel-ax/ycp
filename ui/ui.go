@@ -15,13 +15,12 @@ import (
 )
 
 // DisplayHomeScreen displays the home screen with parameters
-func DisplayHomeScreen(totalLimit, timeLimit, redisCount int, finalComment, apiConnection string) {
+func DisplayHomeScreen(totalLimit, timeLimit, redisCount int, finalComment string) {
 	fmt.Println("=== YouTube Stream Comments Processor ===")
 	fmt.Println("Parameters:")
 	fmt.Printf("Total Limit: %d\n", totalLimit)
 	fmt.Printf("Time Limit: %d seconds\n", timeLimit)
 	fmt.Printf("Final Comment: %s\n", finalComment)
-	fmt.Printf("API Connection: %s\n", apiConnection)
 	fmt.Printf("Redis Count: %d\n", redisCount)
 	fmt.Println("Press Enter to clear the console and start reading comments...")
 }
@@ -29,17 +28,15 @@ func DisplayHomeScreen(totalLimit, timeLimit, redisCount int, finalComment, apiC
 // DisplayFinalScreen displays the final statistics screen with an ANSI graphic
 // on the left 2/3 and statistics on the right 1/3.
 func DisplayFinalScreen(commentsRead, lettersTyped, commandsSent int, triggeredLetters []string) {
-	fd := int(os.Stdout.Fd())
-	width, height, err := term.GetSize(fd)
-	if err != nil || width < 60 {
-		width = 120
-		height = 40
+	width, height, err := term.GetSize(int(os.Stdout.Fd()))
+	if err != nil {
+		width, height = 120, 40
 	}
 
 	// If no graphics directory or no files, fall back to text
 	graphicsDir := "graphics"
 	entries, err := filepath.Glob(filepath.Join(graphicsDir, "*"))
-	if err != nil || len(entries) == 0 {
+	if width < 60 || err != nil || len(entries) == 0 {
 		displayFinalText(commentsRead, lettersTyped, commandsSent, triggeredLetters)
 		return
 	}
@@ -48,9 +45,6 @@ func DisplayFinalScreen(commentsRead, lettersTyped, commandsSent int, triggeredL
 
 	// Image occupies left 2/3, stats the right 1/3
 	imgWidth := width * 2 / 3
-	if imgWidth < 20 {
-		imgWidth = 20
-	}
 
 	opts := ansipx.DefaultOptions()
 	opts.Width = imgWidth
@@ -66,18 +60,15 @@ func DisplayFinalScreen(commentsRead, lettersTyped, commandsSent int, triggeredL
 	statsLines := strings.Split(strings.TrimRight(statsStr, "\n"), "\n")
 
 	imgLines := strings.Split(strings.TrimRight(result, "\n"), "\n")
+	// Only the picture is cut to the window; statistics are always printed whole.
+	imgLines = imgLines[:min(len(imgLines), height)]
 
-	fmt.Print("\033[2J\033[H")
+	// No screen clear: the stop reason printed before must stay visible.
 	fmt.Print("\033[0m")
 
 	rightCol := imgWidth + 2
 
-	maxRows := max(len(imgLines), len(statsLines))
-	if maxRows > height {
-		maxRows = height
-	}
-
-	for i := 0; i < maxRows; i++ {
+	for i := range max(len(imgLines), len(statsLines)) {
 		fmt.Print("\033[2K")
 
 		if i < len(imgLines) {
@@ -123,15 +114,14 @@ func displayFinalText(commentsRead, lettersTyped, commandsSent int, triggeredLet
 
 // ClearConsole clears the console
 func ClearConsole() {
+	// Legacy Windows consoles need cls; everything else understands ANSI codes.
 	if runtime.GOOS == "windows" {
 		cmd := exec.Command("cmd", "/c", "cls")
-		cmd.Stdout = os.Stdout
-		cmd.Run()
-	} else {
-		cmd := exec.Command("clear")
 		cmd.Stdout = os.Stdout
 		if err := cmd.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "error clearing console: %v\n", err)
 		}
+		return
 	}
+	fmt.Print("\033[H\033[2J\033[3J")
 }

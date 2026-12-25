@@ -19,7 +19,7 @@ func TestDisplayHomeScreen_Output(t *testing.T) {
 	}()
 
 	// Call the function with sample values
-	DisplayHomeScreen(100, 3600, 5, "exit", "https://api.local")
+	DisplayHomeScreen(100, 3600, 5, "exit")
 	// Finish writing to the pipe and read output
 	w.Close()
 	var buf bytes.Buffer
@@ -140,5 +140,34 @@ func TestFormatStats_NoTriggered(t *testing.T) {
 
 	if strings.Contains(result, "Triggered") {
 		t.Errorf("expected no triggered letters section, got:\n%s", result)
+	}
+}
+
+// Statistics taller than the window must not be cut off next to the picture.
+func TestDisplayFinalScreen_KeepsAllStats(t *testing.T) {
+	t.Chdir("..") // graphics/ is at the repo root
+	out, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = out
+	defer func() { os.Stdout = old }()
+
+	letters := make([]string, 60)
+	for i := range letters {
+		letters[i] = "a"
+	}
+	DisplayFinalScreen(1, 2, 3, letters)
+
+	data, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "Triggered: "+strings.Repeat("a", 60)) {
+		t.Error("statistics were cut off")
+	}
+	if strings.Contains(string(data), "\033[2J") {
+		t.Error("final screen must not clear the console")
 	}
 }

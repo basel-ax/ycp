@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -18,7 +19,7 @@ type RedisClient struct {
 // NewRedisClient creates a new RedisClient instance
 func NewRedisClient(host, port, password string, db int) (*RedisClient, error) {
 	client := redis.NewClient(&redis.Options{
-		Addr:     fmt.Sprintf("%s:%s", host, port),
+		Addr:     net.JoinHostPort(host, port),
 		Password: password,
 		DB:       db,
 	})
@@ -34,36 +35,23 @@ func NewRedisClient(host, port, password string, db int) (*RedisClient, error) {
 	return &RedisClient{client: client}, nil
 }
 
-// IncrementButtonCount increments the count for a specific button and returns the new count
-func (r *RedisClient) IncrementButtonCount(buttonCode string) (int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	defer cancel()
-	count, err := r.client.Incr(ctx, buttonCode).Result()
-	if err != nil {
-		return 0, err
-	}
-	return int(count), nil
-}
+// hitScript increments a counter and resets it in one atomic step once it
+// reaches the threshold. It returns the count before the reset.
+var hitScript = redis.NewScript(`
+local n = redis.call('INCR', KEYS[1])
+if n >= tonumber(ARGV[1]) then redis.call('SET', KEYS[1], 0) end
+return n`)
 
-// GetButtonCount gets the count for a specific button
-func (r *RedisClient) GetButtonCount(buttonCode string) (int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+// Hit counts one press of key. triggered is true when this press reached
+// threshold, in which case the stored count is already back at 0.
+func (r *RedisClient) Hit(ctx context.Context, key string, threshold int) (count int, triggered bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
-	count, err := r.client.Get(ctx, buttonCode).Int()
+	count, err = hitScript.Run(ctx, r.client, []string{key}, threshold).Int()
 	if err != nil {
-		if err == redis.Nil {
-			return 0, nil
-		}
-		return 0, err
+		return 0, false, err
 	}
-	return count, nil
-}
-
-// ResetButtonCount resets the count for a specific button to 0
-func (r *RedisClient) ResetButtonCount(buttonCode string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	defer cancel()
-	return r.client.Set(ctx, buttonCode, 0, 0).Err()
+	return count, count >= threshold, nil
 }
 
 // Close closes the Redis client connection

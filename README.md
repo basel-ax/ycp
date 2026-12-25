@@ -10,12 +10,12 @@ This is a Golang console application that reads comments from a YouTube stream, 
 - **ANSI art final screen** — random image from `graphics/` displayed on the left 2/3 with statistics on the right 1/3
 - **Clean production startup** — no console messages in normal mode; all data logged to file
 - Support for both real YouTube API and mock data
-- Graceful shutdown via ESC key, SIGINT/SIGTERM, time limit, or total limit
+- Graceful shutdown via Ctrl+C, SIGTERM, time limit, total limit, or the ESC key (Linux, macOS and BSD)
 
 ## Prerequisites
-- Golang
-- Redis
-- YouTube API (optional, for real API integration)
+- Go 1.25.3 or higher
+- A running Redis server
+- YouTube Data API v3 key (optional, for live streams)
 
 ## Installation
 1. Clone the repository:
@@ -46,10 +46,6 @@ This is a Golang console application that reads comments from a YouTube stream, 
    go test -v ./...
    ```
 
-## Prerequisites
-- Go 1.25.3 or higher
-- Redis server running (for production use)
-
 ## Running the Application
 
 ### Normal Mode
@@ -67,7 +63,7 @@ To start the application in development mode (prints comments to console), run t
 In development mode, comments are printed directly to the console instead of being logged to a file, and startup log messages are visible. This is useful for debugging and development purposes.
 
 ### Production Mode
-In normal mode (`./ycp`), the console starts completely empty — no startup messages are shown. All comment data is logged to a timestamped file. The final statistics screen renders a random ANSI graphic from the `graphics/` directory alongside the statistics.
+In normal mode (`./ycp`), the console starts empty apart from warnings, such as YouTube being unavailable. All comment data is logged to a timestamped file. The final statistics screen renders a random ANSI graphic from the `graphics/` directory alongside the statistics.
 
 ## Configuration
 The application can be configured using the `.env` file. Here are the available configuration options:
@@ -79,6 +75,8 @@ The application can be configured using the `.env` file. Here are the available 
 - **YouTube API Key**: Set your YouTube Data API v3 key for real stream integration (`YOUTUBE_API_KEY=`). Optional - required only for live stream comments.
 - **Redis Connection**: Set the Redis connection details (`REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `REDIS_DB`).
 - **Redis Count**: Set the threshold for resetting letter counts (`REDIS_COUNT=5`).
+
+Numbers must be whole numbers and `FINAL_COMMENT` must not be empty, or the app exits with an error. `REDIS_HOST` and `REDIS_PORT` default to `localhost` and `6379`.
 
 ## Final Statistics Screen
 When processing completes (by reaching the total limit, time limit, or detecting the final comment), the application displays a final statistics screen:
@@ -97,6 +95,8 @@ Add JPG or PNG images to the `graphics/` directory to customize the final screen
 1. Get a YouTube Data API v3 key from Google Cloud Console
 2. Set `STREAM_URL` to a YouTube live video URL or ID (e.g., `https://www.youtube.com/watch?v=VIDEO_ID` or just `VIDEO_ID`)
 3. Set `YOUTUBE_API_KEY` to your API key
+
+Only messages posted after the app starts are counted. If YouTube cannot be reached, the app prints a warning and uses mock comments, which are still counted in Redis.
 
 Supported URL formats:
 - `https://www.youtube.com/watch?v=VIDEO_ID`

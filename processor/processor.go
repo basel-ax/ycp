@@ -1,33 +1,17 @@
+// Package processor turns chat comments into letter hits and tracks the run.
 package processor
 
 import (
+	"context"
 	"fmt"
 	"log"
-	"math/rand"
+	"math/rand/v2"
+	"slices"
 	"strings"
 
 	"github.com/basel-ax/ycp/config"
+	"github.com/basel-ax/ycp/redis"
 )
-
-// StatsRecorder abstracts processing statistics tracking.
-type StatsRecorder interface {
-	RecordComment()
-	RecordLetter()
-	RecordCommand()
-	RecordTrigger(letter string)
-}
-
-// Logger abstracts comment and event logging.
-type Logger interface {
-	LogComment(comment string) error
-	LogEvent(event string) error
-}
-
-// Counter abstracts Redis increment/reset operations.
-type Counter interface {
-	IncrementButtonCount(buttonCode string) (int, error)
-	ResetButtonCount(buttonCode string) error
-}
 
 var motivatingMessages = []string{
 	"Almost there!",
@@ -42,96 +26,85 @@ var motivatingMessages = []string{
 	"Great job, do not give up!",
 }
 
-// Processor handles comment processing logic.
+// Stats is what happened during a run.
+type Stats struct {
+	CommentsRead int
+	LettersTyped int
+	CommandsSent int
+	Triggered    []string
+}
+
+// Processor handles comments and owns the run's statistics and command limit.
 type Processor struct {
-	cfg     *config.Config
-	stats   StatsRecorder
-	counter Counter
-	logger  Logger
-	devMode bool
+	finalComment string
+	threshold    int
+	limit        int
+	counter      *redis.RedisClient
+	comments     *log.Logger
+	stats        Stats
 }
 
-// New creates a new Processor with the given dependencies.
-func New(cfg *config.Config, stats StatsRecorder, counter Counter, logger Logger, devMode bool) *Processor {
+// New creates a Processor that records every comment to comments.
+func New(cfg *config.Config, counter *redis.RedisClient, comments *log.Logger) *Processor {
 	return &Processor{
-		cfg:     cfg,
-		stats:   stats,
-		counter: counter,
-		logger:  logger,
-		devMode: devMode,
+		finalComment: cfg.FinalComment,
+		threshold:    cfg.RedisCount,
+		limit:        cfg.TotalLimit,
+		counter:      counter,
+		comments:     comments,
 	}
 }
 
-// Process processes a single comment and returns:
-// - terminate: true if processing should stop (final comment detected)
-// - triggeredLetter: the letter that reached the threshold (if any), so main
-//   can increment TotalLimit without the processor mutating config.
-func (p *Processor) Process(comment string) (terminate bool, triggeredLetter string) {
-	p.logOrPrint(comment)
-
-	if p.checkFinal(comment) {
-		return true, ""
-	}
-
-	triggeredLetter = p.processDoubleLetters(comment)
-
-	p.stats.RecordComment()
-	return false, triggeredLetter
+// Stats returns a copy of the statistics so far.
+func (p *Processor) Stats() Stats {
+	stats := p.stats
+	stats.Triggered = slices.Clone(stats.Triggered)
+	return stats
 }
 
-func (p *Processor) logOrPrint(comment string) {
-	if p.logger != nil {
-		if err := p.logger.LogComment(comment); err != nil {
-			log.Printf("Error logging comment: %v", err)
-		}
-	} else if p.devMode {
-		fmt.Printf("Comment: %s\n", comment)
-	}
-}
+// Process handles one comment. done is true once the final comment has been
+// seen or the command limit has been reached.
+func (p *Processor) Process(ctx context.Context, comment string) (done bool) {
+	p.comments.Println(comment)
 
-func (p *Processor) checkFinal(comment string) bool {
-	if p.cfg.FinalComment != "" && strings.Contains(comment, p.cfg.FinalComment) {
-		if p.logger != nil {
-			if err := p.logger.LogEvent("FINAL_COMMENT detected"); err != nil {
-				log.Printf("Error logging event: %v", err)
+	if p.finalComment != "" && strings.Contains(comment, p.finalComment) {
+		log.Println("[EVENT] FINAL_COMMENT detected")
+		return true
+	}
+	p.stats.CommentsRead++
+
+	previous := rune(-1)
+	for _, r := range comment {
+		if r == previous && strings.ContainsRune(p.finalComment, r) {
+			p.hit(ctx, string(r))
+			if p.stats.CommandsSent >= p.limit {
+				return true
 			}
 		}
-		return true
+		previous = r
 	}
 	return false
 }
 
-func (p *Processor) processDoubleLetters(comment string) string {
-	for i := 0; i < len(comment)-1; i++ {
-		if comment[i] != comment[i+1] {
-			continue
+// hit counts one doubled letter. A triggered letter raises the command limit.
+func (p *Processor) hit(ctx context.Context, letter string) {
+	count, triggered, err := p.counter.Hit(ctx, letter, p.threshold)
+	if err != nil {
+		if ctx.Err() == nil { // not just the run stopping
+			log.Printf("Error counting %s: %v", letter, err)
+			fmt.Printf("Redis error, %q was not counted\n", letter)
 		}
-
-		charStr := string(comment[i])
-		if !strings.Contains(p.cfg.FinalComment, charStr) {
-			continue
-		}
-
-		count, err := p.counter.IncrementButtonCount(charStr)
-		if err != nil {
-			log.Printf("Error incrementing count for %s: %v", charStr, err)
-			continue
-		}
-
-		if count >= p.cfg.RedisCount {
-			if err := p.counter.ResetButtonCount(charStr); err != nil {
-				log.Printf("Error resetting count for %s: %v", charStr, err)
-			}
-			p.stats.RecordTrigger(charStr)
-			fmt.Printf("%s\n", charStr)
-			return charStr
-		} else {
-			msg := motivatingMessages[rand.Intn(len(motivatingMessages))]
-			fmt.Printf("%s (%d/%d)\n", msg, count, p.cfg.RedisCount)
-		}
-
-		p.stats.RecordLetter()
-		p.stats.RecordCommand()
+		return
 	}
-	return ""
+	p.stats.LettersTyped++
+	p.stats.CommandsSent++
+
+	if triggered {
+		p.limit++
+		p.stats.Triggered = append(p.stats.Triggered, letter)
+		fmt.Println(letter)
+		return
+	}
+	msg := motivatingMessages[rand.IntN(len(motivatingMessages))]
+	fmt.Printf("%s (%d/%d)\n", msg, count, p.threshold)
 }

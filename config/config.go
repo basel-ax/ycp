@@ -1,8 +1,11 @@
 package config
 
 import (
+	"cmp"
+	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -10,7 +13,6 @@ type Config struct {
 	TotalLimit    int
 	TimeLimit     int
 	FinalComment  string
-	APIConnection string
 	StreamURL     string
 	YouTubeAPIKey string
 	RedisHost     string
@@ -20,56 +22,58 @@ type Config struct {
 	RedisCount    int
 }
 
+// LoadConfig reads filePath into the environment and builds a validated Config.
 func LoadConfig(filePath string) (*Config, error) {
-	config := &Config{}
-
 	if err := loadEnvFile(filePath); err != nil {
-		return nil, fmt.Errorf("error loading .env file: %v", err)
+		return nil, fmt.Errorf("error loading .env file: %w", err)
 	}
 
-	config.TotalLimit = getEnvAsInt("TOTAL_LIMIT", 100)
-	config.TimeLimit = getEnvAsInt("TIME_LIMIT", 3600)
-	config.FinalComment = os.Getenv("FINAL_COMMENT")
-	config.APIConnection = os.Getenv("API_CONNECTION")
-	config.StreamURL = os.Getenv("STREAM_URL")
-	config.YouTubeAPIKey = os.Getenv("YOUTUBE_API_KEY")
-	config.RedisHost = os.Getenv("REDIS_HOST")
-	config.RedisPort = os.Getenv("REDIS_PORT")
-	config.RedisPassword = os.Getenv("REDIS_PASSWORD")
-	config.RedisDB = getEnvAsInt("REDIS_DB", 0)
-	config.RedisCount = getEnvAsInt("REDIS_COUNT", 5)
+	config := &Config{
+		FinalComment:  os.Getenv("FINAL_COMMENT"),
+		StreamURL:     os.Getenv("STREAM_URL"),
+		YouTubeAPIKey: os.Getenv("YOUTUBE_API_KEY"),
+		RedisHost:     cmp.Or(os.Getenv("REDIS_HOST"), "localhost"),
+		RedisPort:     cmp.Or(os.Getenv("REDIS_PORT"), "6379"),
+		RedisPassword: os.Getenv("REDIS_PASSWORD"),
+	}
+	if config.FinalComment == "" {
+		return nil, errors.New("FINAL_COMMENT must be set: only its characters are counted")
+	}
 
-	if err := validateConfig(config); err != nil {
-		return nil, err
+	for _, n := range []struct {
+		key           string
+		dst           *int
+		fallback, min int
+	}{
+		{"TOTAL_LIMIT", &config.TotalLimit, 100, 1},
+		{"TIME_LIMIT", &config.TimeLimit, 3600, 1},
+		{"REDIS_COUNT", &config.RedisCount, 5, 1},
+		{"REDIS_DB", &config.RedisDB, 0, 0},
+	} {
+		value, err := getEnvAsInt(n.key, n.fallback)
+		if err != nil {
+			return nil, err
+		}
+		if value < n.min {
+			return nil, fmt.Errorf("%s must be at least %d, got %d", n.key, n.min, value)
+		}
+		*n.dst = value
 	}
 
 	return config, nil
 }
 
-func validateConfig(config *Config) error {
-	if config.TotalLimit <= 0 {
-		return fmt.Errorf("TOTAL_LIMIT must be greater than 0, got %d", config.TotalLimit)
-	}
-	if config.TimeLimit <= 0 {
-		return fmt.Errorf("TIME_LIMIT must be greater than 0, got %d", config.TimeLimit)
-	}
-	if config.RedisCount <= 0 {
-		return fmt.Errorf("REDIS_COUNT must be greater than 0, got %d", config.RedisCount)
-	}
-	return nil
-}
-
-func getEnvAsInt(key string, defaultValue int) int {
+// getEnvAsInt returns defaultValue when key is unset and an error when it is not a number.
+func getEnvAsInt(key string, defaultValue int) (int, error) {
 	valueStr := os.Getenv(key)
 	if valueStr == "" {
-		return defaultValue
+		return defaultValue, nil
 	}
-	var value int
-	_, err := fmt.Sscanf(valueStr, "%d", &value)
+	value, err := strconv.Atoi(valueStr)
 	if err != nil {
-		return defaultValue
+		return 0, fmt.Errorf("%s must be a whole number, got %q", key, valueStr)
 	}
-	return value
+	return value, nil
 }
 
 func loadEnvFile(filePath string) error {

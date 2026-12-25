@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -21,9 +22,6 @@ func TestLoadConfig_ValidFile(t *testing.T) {
 	if cfg.FinalComment != expected {
 		t.Fatalf("Expected FinalComment to be %q, got %q", expected, cfg.FinalComment)
 	}
-	if cfg.APIConnection != "" {
-		t.Fatalf("Expected APIConnection to be empty, got %q", cfg.APIConnection)
-	}
 	if cfg.RedisHost != "localhost" {
 		t.Fatalf("Expected RedisHost to be 'localhost', got %q", cfg.RedisHost)
 	}
@@ -38,38 +36,35 @@ func TestLoadConfig_ValidFile(t *testing.T) {
 	}
 }
 
-func TestGetEnvAsInt_DefaultValue(t *testing.T) {
-	key := "TEST_CONFIG_DEFAULT_VALUE_XYZ_UNSET"
-	_ = os.Unsetenv(key)
-
-	got := getEnvAsInt(key, 42)
-	if got != 42 {
-		t.Fatalf("Expected default value 42, got %d", got)
+func TestLoadConfig_DefaultsAndErrors(t *testing.T) {
+	keys := []string{"FINAL_COMMENT", "TOTAL_LIMIT", "TIME_LIMIT", "REDIS_COUNT", "REDIS_DB", "REDIS_HOST", "REDIS_PORT"}
+	tests := []struct {
+		env    string
+		wantOK bool
+	}{
+		{"FINAL_COMMENT=exit", true},
+		{"", false},
+		{"FINAL_COMMENT=exit\nTOTAL_LIMIT=10O", false},
+		{"FINAL_COMMENT=exit\nTIME_LIMIT=0", false},
+		{"FINAL_COMMENT=exit\nREDIS_COUNT=five", false},
+		{"FINAL_COMMENT=exit\nREDIS_DB=-1", false},
 	}
-}
-
-func TestGetEnvAsInt_InvalidValue(t *testing.T) {
-	key := "TEST_CONFIG_INVALID_VALUE_XYZ"
-	if err := os.Setenv(key, "not_an_int"); err != nil {
-		t.Fatalf("Failed to set env var: %v", err)
-	}
-	defer os.Unsetenv(key)
-
-	got := getEnvAsInt(key, 99)
-	if got != 99 {
-		t.Fatalf("Expected default value 99 on invalid input, got %d", got)
-	}
-}
-
-func TestGetEnvAsInt_ValidValue(t *testing.T) {
-	key := "TEST_CONFIG_VALID_VALUE_XYZ"
-	if err := os.Setenv(key, "123"); err != nil {
-		t.Fatalf("Failed to set env var: %v", err)
-	}
-	defer os.Unsetenv(key)
-
-	got := getEnvAsInt(key, 0)
-	if got != 123 {
-		t.Fatalf("Expected value 123, got %d", got)
+	for _, tc := range tests {
+		t.Run(tc.env, func(t *testing.T) {
+			for _, key := range keys {
+				t.Setenv(key, "")
+			}
+			path := filepath.Join(t.TempDir(), ".env")
+			if err := os.WriteFile(path, []byte(tc.env), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(path)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("err = %v, wantOK %v", err, tc.wantOK)
+			}
+			if tc.wantOK && (cfg.TotalLimit != 100 || cfg.RedisHost != "localhost" || cfg.RedisPort != "6379") {
+				t.Errorf("defaults not applied: %+v", cfg)
+			}
+		})
 	}
 }

@@ -30,11 +30,11 @@ The YouTube Stream Comments Processor is a Go 1.25 console application that read
 - **No goroutine leaks** — all goroutines must have a cleanup path via ctx.Done()
 
 ## Concurrency Patterns
-- Main uses `context.WithCancel` for graceful shutdown (SIGINT/SIGTERM)
-- `fetchYouTubeComments` respects ctx cancellation with select on ctx.Done()
+- Main consumes the comment stream itself (`run`); the processor is single-threaded and owns stats and the command limit
+- ESC, SIGINT/SIGTERM and the time limit all cancel one context chain
+- `youtube.Open` connects synchronously (3-second timeout) and then polls in a goroutine until ctx ends
 - Mock comment goroutine checks ctx.Done() before sending to channel
-- YouTube API connection has a 3-second timeout; uses separate `ytCtx`/`ytCancel` to stop the goroutine on fallback
-- Processing goroutine calls `cancel()` when done or on TotalLimit
+- `ui.WatchQuit` returns a restore func that stops its goroutine and restores the terminal
 
 ## Testing Instructions
 - Test files named *_test.go and colocated with source code
@@ -44,10 +44,13 @@ The YouTube Stream Comments Processor is a Go 1.25 console application that read
 - Clean up test artifacts (test log files) in test cleanup
 
 ## Project Structure
-- main.go: Application entry point — comment reading, processing, YouTube integration, concurrency orchestration
+- main.go: Application entry point — wiring, source selection with mock fallback, run loop
+- processor/: Comment processing, run statistics, command limit
+- youtube/: YouTube live chat source (`Open`)
+- mock/: Mock comment source (`Open`)
 - config/: Configuration loading and validation (custom .env parser, not godotenv)
 - redis/: Redis client wrapper with 5s timeout on all operations
-- ui/: Console display functions (home screen, final screen, clear console)
+- ui/: Console display functions (home screen, final screen, clear console) and the ESC key watcher (`quit_*.go`, per platform)
 
 ## YouTube Integration Notes
 - When STREAM_URL is empty: Uses built-in mock comment stream for testing
@@ -59,15 +62,16 @@ The YouTube Stream Comments Processor is a Go 1.25 console application that read
   - Just the `VIDEO_ID`
 - Fallback to mock on any API error, timeout, or configuration issue
 - Video ID extraction uses `url.Parse` and handles various URL formats
+- The API key is sent in the `X-goog-api-key` header, never in the URL
+- The first chat page (history) is skipped; permanent API errors end the stream
 - HTTP client has 30s timeout for YouTube API calls
 
 ## Configuration
 - Loaded from `.env` file using a custom parser in `config/config.go` (not joho/godotenv)
 - All configuration variables have sensible defaults
-- Config validation ensures TotalLimit, TimeLimit, and RedisCount are > 0
+- Config validation: TotalLimit, TimeLimit, RedisCount > 0; RedisDB >= 0; numbers must parse; FinalComment required
 - StreamURL: YouTube stream URL or video ID (empty = mock mode)
 - YouTubeAPIKey: YouTube Data API v3 key (required for real stream integration)
-- APIConnection: Reserved for future API integration features
 
 ## Security
 - `.env` is gitignored — real API keys and secrets go there
